@@ -17,6 +17,8 @@ import wave
 
 from audio_injection_trial import inject_once,word_turn
 from bridge_client import compact,BridgeError
+from lesson_material import collect
+from lesson_status import question_group
 from project_paths import SKILL
 from screen_frames import display_adb,check_display_visible
 from training_session import Session
@@ -65,7 +67,8 @@ def choices(nodes,bounds):
 def versions(skill):
     root=Path(__file__).resolve().parent
     files=[root/name for name in ('training_worker.py','workflow_session.py','bridge_client.py',
-           'training_session.py','audio_injection_trial.py','target_audio_capture.py','screen_frames.py')]
+           'training_session.py','audio_injection_trial.py','target_audio_capture.py','screen_frames.py',
+           'ucampus_readonly.py','lesson_status.py','lesson_material.py')]
     files.extend(skill/'scripts'/name for name in ('runtime.py','ucampus-control.py','make-speech.ps1','audio-parts.py'))
     return {str(p.resolve()):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
 
@@ -225,6 +228,31 @@ class Worker:
         except BaseException as error:
             report.update(status='paused' if isinstance(error,Paused) else 'needs_review',error=str(error));save();raise
 
+    def review(self, command):
+        required = {'command', 'first', 'last', 'material', 'start', 'seconds'}
+        if not required <= command.keys() or command.keys() - required - {'subtitle','subtitle_offset'}:
+            raise ValueError('Review requires visible first/last anchors, local material, start and seconds')
+
+        def visible_group():
+            view = self.client.observe_visible(full=True)
+            if view['truncated']:
+                raise ValueError('Question snapshot is truncated')
+            return view, question_group(self.client.nodes.values(), command['first'], command['last'])
+
+        try:
+            view, questions = visible_group()
+            material = collect(command['material'], command['start'], command['seconds'],
+                               subtitle=command.get('subtitle'), subtitle_offset=command.get('subtitle_offset'), uid=self.args.uid,
+                               read_wav=self.parts.read_part, transcribe=self.text)
+            after, current = visible_group()
+        except (OSError, ValueError, RuntimeError, ImportError, subprocess.TimeoutExpired) as error:
+            return {'status': 'needs_review', 'reason': str(error)}
+        if view['window'] != after['window'] or questions != current:
+            return {'status': 'needs_review', 'reason': 'Question group changed during material collection'}
+        return {'status': 'needs_review' if material['source'] == 'unavailable' else 'evidence_available',
+                'snapshot_id': after['snapshot_id'], 'display_id': self.client.display_id,
+                'questions': questions, 'material': material}
+
     def execute(self,command):
         self.check()
         if versions(self.args.skill)!=self.initial_versions:raise BridgeError('Runtime files changed; restart from a fresh observed boundary')
@@ -235,26 +263,41 @@ class Worker:
         if kind=='observe' and set(command)=={'command'}:return self.client.observe()
         self.sequence+=1;directory=self.root/f'stage-{self.sequence:03}'
         began=time.monotonic();started=datetime.now(timezone.utc).isoformat();requests=self.request
+        metrics={}
         try:
             if kind=='pre':result=self.pre(command,directory)
-            elif kind=='plan' and set(command)=={'command','plan'}:
+            elif kind=='weekly' and set(command)=={'command'}:result=self.client.weekly()
+            elif kind=='reconcile' and set(command)=={'command','checkpoint'}:result=self.client.reconcile(command['checkpoint'])
+            elif kind=='review':
+                result=self.review(command)
+                metrics={'result_status':result['status'],'visible_rows':len(result.get('questions',[])),
+                         'material_source':result.get('material',{}).get('source')}
+            elif kind=='plan' and command.keys() in ({'command','plan'}, {'command','plan','material_mode'}):
                 plan=validate(command['plan'],self.root)
                 self.check(sum(s.get('timeout',30) for s in plan['steps']))
                 captures=any(s['action']=='capture' for s in plan['steps'])
-                if captures:self.warm()
+                mode=command.get('material_mode','inline')
+                if mode not in ('inline','grouped','deferred') or (not captures and 'material_mode' in command):
+                    raise ValueError('Use inline, grouped or deferred material_mode with a capture plan')
+                if captures:metrics['material_mode']=mode
+                live_asr=captures and mode!='deferred'
+                if live_asr:self.warm()
                 runner=Runner(self.session,directory,self.root,runtime=self.runtime,uid=self.args.uid,skill=self.args.skill,
-                              capture_transcriber=self.transcribe_capture if captures else None)
+                              capture_transcriber=self.transcribe_capture if live_asr else None)
                 runner.stop=self.root/'pause.stop';result=runner.run(plan)
-                if captures:
+                if captures and mode=='inline':
                     result['transcripts']=[json.loads(line) for path in sorted(directory.glob('step-*/audio/transcript.jsonl'))
                                            for line in path.read_text(encoding='utf-8').splitlines()]
+                elif captures:
+                    result['captures']=[{'file':str(directory/f"step-{step['index']:02}"/'audio'/'capture.wav'),
+                                         'seconds':step['audio_seconds']} for step in result['steps'] if step['action']=='capture']
             elif kind=='transcribe' and set(command)=={'command','wav','start','seconds'}:
                 if type(command['start']) not in (int,float) or command['start']<0 or type(command['seconds']) not in (int,float) or not 1<=command['seconds']<=90:
                     raise ValueError('Transcribe one bounded 1..90 second interval')
                 result={'transcript':self.text(self.parts.read_part(Path(command['wav']).resolve(strict=True),command['start'],command['seconds']))}
-            else:raise ValueError('Use observe, pre, plan or transcribe')
+            else:raise ValueError('Use observe, weekly, review, reconcile, pre, plan or transcribe')
             self.event('stage_complete',stage=self.sequence,stage_kind=kind,purpose=purpose,started_at=started,
-                       seconds=round(time.monotonic()-began,3),decision_requests=self.request-requests)
+                       seconds=round(time.monotonic()-began,3),decision_requests=self.request-requests,**metrics)
             return {'stage':self.sequence,'result':result,'evidence':str(directory if directory.exists() else self.root)}
         except BaseException as error:
             self.event('stage_failed',stage=self.sequence,stage_kind=kind,purpose=purpose,started_at=started,

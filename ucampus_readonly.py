@@ -7,6 +7,8 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 
+from lesson_status import history_match, weekly_fields, weekly_ui
+
 BASE = Path(__file__).resolve().parent
 MAX_BYTES = 4 * 1024 * 1024
 PACKAGE = "cn.unipus.cloud"
@@ -17,15 +19,19 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def read_ui(root, name):
+def cached_file(root, name, suffixes):
     path = (root / name).resolve(strict=True)
-    if not path.is_relative_to(root) or path.suffix.lower() != ".xml":
-        raise ValueError("Only XML inside the configured UI directory is allowed")
+    if not path.is_relative_to(root) or not path.is_file() or path.suffix.lower() not in suffixes:
+        raise ValueError("Expected a supported file inside the configured UI directory")
     with path.open("rb") as stream:
         raw = stream.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
-        raise ValueError("XML exceeds the 4 MiB limit")
-    text = raw.decode("utf-8-sig")
+        raise ValueError("Snapshot exceeds the 4 MiB limit")
+    return path, raw.decode("utf-8-sig")
+
+
+def read_ui(root, name):
+    path, text = cached_file(root, name, {".xml"})
     if "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
         raise ValueError("Oversized XML or DTD/entity declarations are not supported")
     tree = ET.fromstring(text)
@@ -92,12 +98,56 @@ def lookup(query=""):
     return {"apk": data["apk"], "findings": hits, "runtime_verified": False}
 
 
+def saved_result(path, result):
+    return {"source": path.name, "cached": True,
+            "modified_utc": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(), **result}
+
+
+def weekly(root, file):
+    if Path(file).suffix.lower() == ".xml":
+        view = read_ui(root, file)
+        return {k: view[k] for k in ("source", "cached", "modified_utc")} | weekly_ui(view["elements"].values())
+    path, text = cached_file(root, file, {".json"})
+    data = json.loads(text)
+    if isinstance(data, list):
+        result = weekly_ui(data)
+    elif isinstance(data, dict):
+        if data.get("truncated") or data.get("package", PACKAGE) != PACKAGE or "base" in data:
+            raise ValueError("Use a complete U-campus snapshot")
+        nodes = data.get("nodes", data.get("elements"))
+        if isinstance(nodes, dict):
+            result = weekly_ui(nodes.values())
+        else:
+            fields = [r for r in (data, *(data.get(k) for k in ("value","data","payload","result"))) if isinstance(r, dict)
+                      and ("weekDoneTaskCount" in r or "weekFrequency" in r)]
+            result = weekly_fields(fields[0] if len(fields) == 1 else {})
+            result["kind"] = None
+    else:
+        raise ValueError("Expected an app snapshot or a single track's platform status")
+    return saved_result(path, result)
+
+
+def history(root, file, task_id, answer_version):
+    path, text = cached_file(root, file, {".json"})
+    data = json.loads(text)
+    page = data.get("value", data) if isinstance(data, dict) else data
+    rows = page.get("list") if isinstance(page, dict) else page
+    return saved_result(path, history_match(rows, task_id, answer_version))
+
+
 TOOLS = [
     {"name": "ucampus_cached_ui", "description": "Read saved U-campus XML as text/button state, or return changes versus an explicit older XML. Cached evidence only; never captures or controls a phone. References are valid only in these snapshots.",
      "inputSchema": {"type": "object", "properties": {"xml": {"type": "string", "default": "latest-ui.xml"}, "previous": {"type": "string"}}, "additionalProperties": False},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "ucampus_findings", "description": "Search locally verified APK/Mika research, evidence locations and unverified limitations. Does not call course APIs or expose login data.",
      "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "default": ""}}, "additionalProperties": False},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "ucampus_weekly", "description": "Read weekly counts from one saved app XML, full UI JSON or platform status export.",
+     "inputSchema": {"type": "object", "properties": {"file": {"type": "string"}}, "required": ["file"], "additionalProperties": False},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "ucampus_history", "description": "Look for the exact task and answer version in the current account and track's saved history. A miss is inconclusive.",
+     "inputSchema": {"type": "object", "properties": {"file": {"type": "string"}, "task_id": {"type": "string"},
+                     "answer_version": {"type": "integer", "minimum": 1}}, "required": ["file", "task_id", "answer_version"], "additionalProperties": False},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
 ]
 
@@ -130,10 +180,20 @@ def dispatch(request, root):
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments", {})
         tool = next((t for t in TOOLS if t["name"] == name), None)
-        if not tool or not isinstance(args, dict) or any(k not in tool["inputSchema"]["properties"] or not isinstance(v, str) for k, v in args.items()):
+        if not tool or not isinstance(args, dict):
+            return rpc_error(request_id, -32602, "Unknown tool or invalid arguments")
+        schema = tool["inputSchema"]
+        if set(schema.get("required", [])) - args.keys() or any(
+            k not in schema["properties"] or type(v) is not {"string": str, "integer": int}[schema["properties"][k]["type"]]
+            for k, v in args.items()
+        ):
             return rpc_error(request_id, -32602, "Unknown tool or invalid arguments")
         try:
-            value = brief(root, **args) if name == "ucampus_cached_ui" else lookup(**args)
+            if name == "ucampus_findings":
+                value = lookup(**args)
+            else:
+                handler = {"ucampus_cached_ui": brief, "ucampus_weekly": weekly, "ucampus_history": history}[name]
+                value = handler(root, **args)
             result = {"content": [{"type": "text", "text": encode(value)}], "isError": False}
         except (ValueError, OSError, ET.ParseError) as exc:
             result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
@@ -166,6 +226,12 @@ def main():
     ui.add_argument("--previous")
     find = commands.add_parser("find", help="search static findings")
     find.add_argument("query", nargs="?", default="")
+    week = commands.add_parser("weekly", help="read a saved weekly page or status export")
+    week.add_argument("file")
+    attempt = commands.add_parser("history", help="check a saved history page for an exact attempt")
+    attempt.add_argument("file")
+    attempt.add_argument("--task-id", required=True)
+    attempt.add_argument("--answer-version", required=True, type=int)
     args = parser.parse_args()
     root = args.ui_dir.resolve(strict=True)
     if not root.is_dir():
@@ -174,7 +240,15 @@ def main():
         serve(root)
     else:
         try:
-            print(encode(brief(root, args.xml, args.previous) if args.command == "ui" else lookup(args.query)))
+            if args.command == "ui":
+                result = brief(root, args.xml, args.previous)
+            elif args.command == "weekly":
+                result = weekly(root, args.file)
+            elif args.command == "history":
+                result = history(root, args.file, args.task_id, args.answer_version)
+            else:
+                result = lookup(args.query)
+            print(encode(result))
         except (ValueError, OSError, ET.ParseError) as exc:
             parser.exit(1, str(exc) + "\n")
 

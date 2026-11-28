@@ -7,7 +7,8 @@ import statistics
 import sys
 import time
 from pathlib import Path
-from ucampus_readonly import encode, PROTOCOLS, rpc_error
+from lesson_status import weekly_ui
+from ucampus_readonly import cached_file, encode, PROTOCOLS, rpc_error
 
 MAX_RESPONSE = 4 * 1024 * 1024
 TARGET = "cn.unipus.cloud"
@@ -159,6 +160,40 @@ class Client:
         self.last, self.last_view = data, view
         return result
 
+    def weekly(self):
+        view = self.observe_visible(full=True)
+        if view["truncated"]:
+            raise BridgeError("Weekly counts need a complete visible snapshot")
+        return {"cached": False, "snapshot_id": view["snapshot_id"], "display_id": self.display_id,
+                **weekly_ui(self.nodes.values())}
+
+    def reconcile(self, checkpoint):
+        if not isinstance(checkpoint, str) or checkpoint.startswith(("\\\\", "//")) or "://" in checkpoint:
+            raise ValueError("Use a local workflow checkpoint")
+        path = Path(checkpoint)
+        _, raw = cached_file(path.parent.resolve(strict=True), path.name, {".json"})
+        state = json.loads(raw)
+        if not isinstance(state, dict) or state.get("status") not in ("running", "paused", "needs_review", "complete"):
+            raise ValueError("Expected a workflow checkpoint")
+        current = self.weekly()
+        index, pending = state.get("in_flight"), state.get("pending_click")
+        result = {"weekly": current, "in_flight": index, "status": "unknown"}
+        if type(index) is not int or not isinstance(pending, dict) or pending.get("index") != index:
+            return result
+        def visible(selector):
+            ref = self.select(selector, missing_ok=True)
+            return ref is not None and self.nodes[ref].get("enabled") is True
+        anchors = pending.get("before")
+        if not isinstance(anchors, list) or not 1 <= len(anchors) <= 8:
+            return result
+        try:
+            expected = visible(pending.get("expect"))
+            before = all(visible(selector) for selector in anchors)
+        except (BridgeError, ValueError):
+            return result
+        return {**result, "status": "expected_state_visible" if expected else "unknown",
+                "postcondition_visible": expected, "original_anchors_visible": before}
+
     def select(self, selector, missing_ok=False):
         if not isinstance(selector, dict) or not selector or set(selector) - {"id", "text", "description"} or any(not isinstance(v, str) or not v for v in selector.values()):
             raise ValueError("Selector needs exact id, text and/or description")
@@ -224,6 +259,8 @@ class Client:
 
 
 TOOLS = [
+    {"name": "ucampus_live_weekly", "description": "Read the currently visible weekly counters or training report on the selected U-campus display.",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}, "annotations": {"readOnlyHint": True}},
     {"name": "ucampus_observe", "description": "Read live U-campus controls via an already authorized local bridge; reuse the connection and return changes. wait_ms waits up to 5000 ms for a UI event, not for task completion.",
      "inputSchema": {"type": "object", "properties": {"wait_ms": {"type": "integer", "minimum": 0, "maximum": 5000}, "full": {"type": "boolean"}}, "additionalProperties": False}, "annotations": {"readOnlyHint": True}},
     {"name": "ucampus_click", "description": "Click one enabled node from a fresh live snapshot. Rejects stale/changed/foreign screens. dispatched does not prove completion. Never retries a click.",
@@ -253,7 +290,8 @@ def dispatch(request, client):
         result = {"tools": TOOLS}
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments", {})
-        functions = {"ucampus_observe": client.observe, "ucampus_click": client.click, "ucampus_batch": client.batch}
+        functions = {"ucampus_observe": client.observe, "ucampus_click": client.click, "ucampus_batch": client.batch,
+                     "ucampus_live_weekly": client.weekly}
         if name not in functions or not isinstance(args, dict):
             return rpc_error(ident, -32602, "Unknown tool or invalid arguments")
         try:
@@ -272,6 +310,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve")
     commands.add_parser("observe")
+    commands.add_parser("weekly")
+    recovery = commands.add_parser("reconcile", help="compare a pending checkpoint with the current visible app, read-only")
+    recovery.add_argument("checkpoint")
     commands.add_parser("displays")
     benchmark = commands.add_parser("benchmark")
     benchmark.add_argument("--count", type=int, default=20)
@@ -292,6 +333,10 @@ def main():
                     print(encode(response), flush=True)
         elif args.command == "observe":
             print(encode(client.observe(full=True)))
+        elif args.command == "weekly":
+            print(encode(client.weekly()))
+        elif args.command == "reconcile":
+            print(encode(client.reconcile(args.checkpoint)))
         elif args.command == "displays":
             print(encode(client.rpc("windows")))
         else:

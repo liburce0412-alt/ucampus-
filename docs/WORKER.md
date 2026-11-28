@@ -66,7 +66,33 @@ USB 重连后重新核对同一设备、转发和显示映射；旧显示 ID 与
 
 交接及上下文压缩后，按消息 ID 与时间核对最新用户指令和反馈是否已解决；必要时读取对应会话的用户原话。旧暂停记录不能覆盖后来明确的「继续」，旧耳机投诉不能被重复解释成新停止要求。新的停止仍优先执行；恢复时按平台当前断点，不按过时摘要重做或清理。
 
+## 正文题组与断线核对
+
+在听力正文页，从已读控件里选两个唯一的文字作为范围起止。把同一课的材料交给常驻执行器，返回区间内可见题干和选项的原始顺序，以及对应材料。执行器在取材料前后分别读取副屏，题组或窗口变化就要求重读。滚动后新出现的题另取一组。Pre 逐题展示时沿用 `pre`。
+
+```json
+{"command":"review","first":"可见的首个题干","last":"可见的末个选项","material":"D:/training/lesson.mkv","start":0,"seconds":90}
+{"command":"weekly"}
+{"command":"reconcile","checkpoint":"D:/training/run/stage-001/checkpoint.json"}
+```
+
+- 有本课 SRT、WebVTT 或带英文字幕的 MP4/MKV 时，可以在含 `capture` 的 worker `plan` 命令顶层加 `"material_mode":"deferred"`。采音照常保存，推迟模型加载。独立字幕可直接用作 `material`，也可用 `subtitle` 与同一时间轴的媒体配对。UID 采音的零点通常早于点播放，配独立字幕时用 `subtitle_offset` 指定字幕零点在采音中的实测秒数。未知偏移时使用采音自己的材料。
+- 只有现场音频时用 `"material_mode":"grouped"`。播放中转写，先返回采音路径和时长。随后把该路径交给 `review`，它会核对 UID，复用覆盖所选区间的 `transcript.jsonl`。缺段时读回原录音。已有调用可继续用默认的 `inline` 接收完整分段文本。
+- 时间以秒计，一次可取 1 至 900 秒。字幕返回每句起止时间，`without_cues` 列出没有字幕的区间，其中也可能是静音。判断某道题缺少依据时，针对该段读取原音频。文件缺失、没有可用语音或页面过期时看 `needs_review`。需要解封装时使用 PATH 中的 ffprobe 和 FFmpeg，模型仍由现有本地 worker 复用。
+- 重连后先读 `reconcile`。它只读一次当前页面，返回周计数、旧页面锚点和原计划后置条件的可见状态。旧断点缺少后置条件或控件不唯一时返回 `unknown`。确认具体提交记录时，在同一账号、课程侧和周次的历史中核对准确的任务 ID 与作答版本。部分历史里查不到记录时保留断点，避免重复提交。
+
+已有快照可从命令行或只读 MCP 复核。周进度支持 Android XML、完整控件 JSON、保存的文字行和单侧平台状态导出。历史支持记录数组或 `value.list`。题目标题、周计数增加和评分完成各自有不同的用途，具体提交以同一次作答的记录为准。
+
+```powershell
+python ucampus_readonly.py --ui-dir D:/training/saved weekly weekly.json
+python ucampus_readonly.py --ui-dir D:/training/saved history history.json --task-id 0007 --answer-version 2
+```
+
+另可直接用 `bridge_client.py --port 8794 --display-id <已核对的副屏ID> weekly` 读当前平台页面。保存的周计数标记为 `cached:true`。平台只显示“已达标、总计 3 次”时，输出保留总数和达标状态，目标值留空。
+
 ## 记录实际收益
+
+题组事件另记材料来源、可见文字行数和核对结果，采音计划记录 `material_mode`。据此可区分字幕复用、已有转写复用和本地重新识别的耗时。
 
 `manifest.json` 记录运行文件版本、设备、显示 ID、初始化和首次模型加载耗时；`events.jsonl` 记录阶段起止、判断等待、短词动作、正常完成或失败。命令可加 `"purpose":"recovery"` 或 `"purpose":"debug"`；默认 `training`。阶段总时长与判断等待会重叠，不能再次相加；判断等待也不等于纯模型计算时间。
 

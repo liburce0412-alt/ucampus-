@@ -182,7 +182,8 @@ class PreparedControlTests(unittest.TestCase):
                              input="".join(json.dumps(r) + "\n" for r in requests), capture_output=True, text=True, encoding="utf-8", timeout=10, check=True)
         results = [json.loads(line) for line in run.stdout.splitlines()]
         self.assertEqual([r["id"] for r in results], [1, 2])
-        self.assertEqual(len(results[1]["result"]["tools"]), 3)
+        self.assertEqual({t["name"] for t in results[1]["result"]["tools"]},
+                         {"ucampus_observe", "ucampus_click", "ucampus_batch", "ucampus_live_weekly"})
         self.assertEqual(run.stderr, "")
 
     def test_password_fields_are_redacted(self):

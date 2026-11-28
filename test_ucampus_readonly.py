@@ -90,7 +90,8 @@ class ReadonlyTests(unittest.TestCase):
         results = [json.loads(line) for line in run.stdout.splitlines()]
         self.assertEqual([r["id"] for r in results], [1, 2, 3, 4])
         self.assertEqual(results[0]["result"]["protocolVersion"], "2025-03-26")
-        self.assertEqual(len(results[1]["result"]["tools"]), 2)
+        self.assertEqual({t["name"] for t in results[1]["result"]["tools"]},
+                         {"ucampus_cached_ui", "ucampus_findings", "ucampus_weekly", "ucampus_history"})
         self.assertTrue(json.loads(results[2]["result"]["content"][0]["text"])["cached"])
         self.assertFalse(results[3]["result"]["isError"])
         self.assertEqual(run.stderr, "")

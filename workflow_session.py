@@ -259,7 +259,10 @@ class Runner:
         try:
             for index,step in enumerate(plan['steps']):
                 self.observe();self.anchors(step['before'])
-                report['in_flight']=index+1;save()
+                report['in_flight']=index+1
+                if step['action']=='click':
+                    report['pending_click']={'index':index+1,'before':step['before'],'expect':step['expect']}
+                save()
                 started=time.monotonic();action=step['action'];result={}
                 if action=='select':result=self.select(step)
                 elif action=='capture':result=self.capture(step,self.work/f'step-{index+1:02}')
@@ -272,7 +275,8 @@ class Runner:
                                            lambda:word_turn(self.session,wav,step['word'],*step['xy']))
                     self.wait(step['expect'],step.get('timeout',30))
                 report['steps'].append({'index':index+1,'action':action,'elapsed_seconds':round(time.monotonic()-started,3),**result})
-                report['completed']=index+1;report['in_flight']=None;save()
+                report['completed']=index+1;report['in_flight']=None
+                report.pop('pending_click',None);save()
             report['status']='complete'
         except BaseException as error:
             report.update(status='paused' if isinstance(error,Paused) else 'needs_review',

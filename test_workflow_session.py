@@ -64,6 +64,7 @@ class WorkflowTests(unittest.TestCase):
         report=json.loads((self.root/'run/checkpoint.json').read_text())
         self.assertEqual(report['status'],'needs_review');self.assertEqual(report['in_flight'],1)
         self.assertEqual(report['completed'],0)
+        self.assertEqual(report['pending_click']['expect'],self.plan()['steps'][0]['expect'])
 
     def test_navigation_waits_through_empty_root_without_reclicking(self):
         original=self.client.observe.side_effect
