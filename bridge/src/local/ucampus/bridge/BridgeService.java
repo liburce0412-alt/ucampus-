@@ -215,7 +215,7 @@ public final class BridgeService extends AccessibilityService {
             .put("unchanged", updated.length() == 0 && removed.length() == 0);
     }
 
-    private boolean click(Snapshot expected, JSONObject request) throws Exception {
+    private boolean perform(Snapshot expected, JSONObject request, boolean forward) throws Exception {
         if (expected == null || !expected.id.equals(request.getString("snapshot_id"))) throw new IOException("unknown_snapshot");
         if (requestedDisplay(request) != expected.display) throw new IOException("display_changed");
         if (SystemClock.elapsedRealtime() - expected.captured > 30000) throw new IOException("stale_snapshot");
@@ -223,7 +223,8 @@ public final class BridgeService extends AccessibilityService {
         if (expected.truncated || now.truncated || !expected.signature.equals(now.signature)) throw new IOException("ui_changed");
         String ref = request.getString("ref");
         JSONObject row = expected.nodes.getJSONObject(ref);
-        if (!row.getBoolean("enabled") || !row.getBoolean("clickable") || row.getBoolean("password")) throw new IOException("not_clickable");
+        if (!row.getBoolean("enabled") || !row.getBoolean(forward ? "scrollable" : "clickable") || row.getBoolean("password"))
+            throw new IOException(forward ? "not_scrollable" : "not_clickable");
         if (!ref.matches("0(?:\\.[0-9]{1,4}){0,64}")) throw new IOException("invalid_ref");
         AccessibilityNodeInfo node = targetRoot(expected.display);
         try {
@@ -237,13 +238,21 @@ public final class BridgeService extends AccessibilityService {
             }
             Rect bounds = new Rect();
             node.getBoundsInScreen(bounds);
-            if (!node.isVisibleToUser() || !node.isEnabled() || !node.isClickable() || node.isPassword()
+            if (!node.isVisibleToUser() || !node.isEnabled() || !(forward ? node.isScrollable() : node.isClickable()) || node.isPassword()
                 || !TARGET.equals(str(node.getPackageName())) || revision.get() != now.revision
                 || !str(node.getViewIdResourceName()).replace(TARGET + ":id/", "").equals(row.getString("id"))
+                || !str(node.getClassName()).equals(row.getString("class"))
                 || !str(node.getText()).equals(row.getString("text"))
+                || !str(node.getContentDescription()).equals(row.getString("description"))
                 || !new JSONArray(new int[]{bounds.left, bounds.top, bounds.right, bounds.bottom}).toString().equals(row.getJSONArray("bounds").toString()))
                 throw new IOException("node_changed");
-            return node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            if (!forward) return node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            List<AccessibilityNodeInfo.AccessibilityAction> actions = node.getActionList();
+            if (actions.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD))
+                return node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+            if (actions.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN))
+                return node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.getId());
+            return false;
         } finally { node.recycle(); }
     }
 
@@ -279,7 +288,7 @@ public final class BridgeService extends AccessibilityService {
                             String method = request.getString("method");
                             if (method.equals("ping")) {
                                 response.put("result", new JSONObject().put("protocol", 1).put("target", TARGET).put("boot", boot)
-                                    .put("display_selection", Build.VERSION.SDK_INT >= 30));
+                                    .put("display_selection", Build.VERSION.SDK_INT >= 30).put("scroll_forward", true));
                             } else if (method.equals("windows")) {
                                 response.put("result", new JSONObject().put("windows", targetWindows()));
                             } else if (method.equals("snapshot") || method.equals("wait")) {
@@ -296,10 +305,10 @@ public final class BridgeService extends AccessibilityService {
                                 }
                                 last = capture(requestedDisplay(request));
                                 response.put("result", snapshotJson(last, base));
-                            } else if (method.equals("click")) {
+                            } else if (method.equals("click") || method.equals("scroll_forward")) {
                                 Snapshot expected = last;
                                 last = null;
-                                response.put("result", new JSONObject().put("dispatched", click(expected, request)).put("verified", false));
+                                response.put("result", new JSONObject().put("dispatched", perform(expected, request, method.equals("scroll_forward"))).put("verified", false));
                             } else throw new IOException("unknown_method");
                         } catch (Exception error) {
                             response.put("error", error instanceof IOException ? error.getMessage() : "invalid_request_or_service_error");

@@ -12,6 +12,9 @@ def xml(text="Next", enabled="true", rotation="0", extra=""):
     return f'<hierarchy rotation="{rotation}"><node package="cn.unipus.cloud" bounds="[0,0][100,200]"><node package="cn.unipus.cloud" text="{text}" content-desc="advance" clickable="true" enabled="{enabled}" bounds="[10,20][60,70]" {extra}/></node></hierarchy>'
 
 
+CARD = ["U听力", "自适应训练", "本周进度", "1/3", "A walk by the lake", "继续训练", "历史训练", "An older title"]
+
+
 class ReadonlyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -76,6 +79,67 @@ class ReadonlyTests(unittest.TestCase):
         self.assertEqual(app.dispatch(call, self.root)["error"]["code"], -32602)
         call["params"] = {"name": "ucampus_cached_ui", "arguments": {"xml": 3}}
         self.assertEqual(app.dispatch(call, self.root)["error"]["code"], -32602)
+        for extra in ({"files": "one.json"}, {"files": [3]}, {"files": []}, {"max_pages": True}, {"kind": "other"}):
+            call["params"] = {"name": "ucampus_history_pages", "arguments": {"kind": "listen", "title": "Lake", **extra}}
+            self.assertEqual(app.dispatch(call, self.root)["error"]["code"], -32602)
+
+    def test_saved_card_formats_origin_and_cache_boundaries(self):
+        nodes = [{"t": t} for t in CARD]
+        self.write("saved.xml", "<hierarchy>" + "".join(
+            f'<node package="cn.unipus.cloud" text="{t}"/>' for t in CARD) + "</hierarchy>")
+        formats = {"compact.json": nodes, "bridge.json": {"package": app.PACKAGE, "nodes": {
+            str(i): {"text": t} for i, t in enumerate(CARD)}}, "elements.json": {"elements": nodes}}
+        for filename, data in formats.items():
+            self.write(filename, json.dumps(data))
+        for filename in ("saved.xml", *formats):
+            card = app.discover(self.root, filename, "listen")
+            self.assertEqual(card["task"], {"kind": "listen", "title": CARD[4], "entry": "继续训练"})
+            self.assertEqual((card["status"], card["remaining"], card["source"], card["cached"]),
+                             ("available", 2, filename, True))
+            self.assertIn("modified_utc", card)
+        other = app.discover(self.root, "compact.json", "speak")
+        self.assertEqual((other["status"], other["task"], other["remaining"]), ("track_mismatch", None, None))
+        for bad in ({"nodes": nodes, "truncated": True}, {"nodes": nodes, "package": "other.app"},
+                    {"nodes": nodes, "updated": {}}, {"value": {"weekDoneTaskCount": 1, "weekFrequency": 3}}):
+            self.write("bad.json", json.dumps(bad))
+            with self.assertRaises(ValueError):
+                app.discover(self.root, "bad.json")
+        with self.assertRaises(ValueError):
+            app.discover(self.root, "//server/share/saved.xml")
+
+    def test_new_cli_commands_match_stdio_for_a_capped_history_and_saved_card(self):
+        self.write("week.json", json.dumps([{"t": t} for t in CARD]))
+        folder = self.root / "history" / "listen"
+        folder.mkdir(parents=True)
+        for number, version in ((1, 1), (2, 2)):
+            (folder / f"page-{number}.json").write_text(json.dumps({"value": {"flowType": "listen", "list": [
+                {"taskId": "007", "ansVersion": version, "paperTitle": CARD[4]}]}}), encoding="utf-8")
+        cli = [sys.executable, "-B", str(app.BASE / "ucampus_readonly.py"), "--ui-dir", str(self.root)]
+        cases = [
+            ("ucampus_discover", {"file": "week.json", "kind": "listen"},
+             ["discover", "week.json", "--kind", "listen"], {"status": "available", "remaining": 2}),
+            ("ucampus_history_pages", {"kind": "listen", "task_id": "007", "answer_version": 2},
+             ["history-pages", "--kind", "listen", "--task-id", "007", "--answer-version", "2"],
+             {"status": "attempt_listed", "pages_scanned": 2}),
+            ("ucampus_history_pages", {"files": ["history/listen/page-1.json", "history/listen/page-2.json"],
+                                      "kind": "listen", "title": CARD[4], "max_pages": 1},
+             ["history-pages", "history/listen/page-1.json", "history/listen/page-2.json", "--kind", "listen",
+              "--title", CARD[4], "--max-pages", "1"],
+             {"status": "unknown", "reason": "title_only", "stop": "page_limit", "title_seen": True})]
+        requests = [app.encode({"jsonrpc": "2.0", "id": index, "method": "tools/call",
+                                "params": {"name": name, "arguments": arguments}})
+                    for index, (name, arguments, _, _) in enumerate(cases)]
+        server = subprocess.run([*cli, "serve"], input="\n".join(requests) + "\n", encoding="utf-8",
+                                capture_output=True, timeout=10, check=True)
+        replies = [json.loads(line) for line in server.stdout.splitlines()]
+        self.assertEqual(len(replies), len(cases))
+        for index, (_, _, args, expected) in enumerate(cases):
+            run = subprocess.run([*cli, *args], encoding="utf-8", capture_output=True, timeout=10, check=True)
+            actual = json.loads(run.stdout)
+            self.assertEqual({k: actual.get(k) for k in expected}, expected)
+            reply = replies[index]
+            self.assertFalse(reply["result"]["isError"])
+            self.assertEqual((reply["id"], json.loads(reply["result"]["content"][0]["text"])), (index, actual))
 
     def test_stdio_handshake_listing_call_and_notification(self):
         self.write("latest-ui.xml", xml())
@@ -91,7 +155,8 @@ class ReadonlyTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in results], [1, 2, 3, 4])
         self.assertEqual(results[0]["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual({t["name"] for t in results[1]["result"]["tools"]},
-                         {"ucampus_cached_ui", "ucampus_findings", "ucampus_weekly", "ucampus_history"})
+                         {"ucampus_cached_ui", "ucampus_findings", "ucampus_weekly", "ucampus_history",
+                          "ucampus_discover", "ucampus_history_pages"})
         self.assertTrue(json.loads(results[2]["result"]["content"][0]["text"])["cached"])
         self.assertFalse(results[3]["result"]["isError"])
         self.assertEqual(run.stderr, "")

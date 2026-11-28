@@ -27,7 +27,7 @@ $env:UCAMPUS_SERIAL = '<核对后的无线IP:端口>'
 python bridge_client.py --port 8794 displays
 ```
 
-服务仅观察 `cn.unipus.cloud`，客户端只连回环地址。端口冲突时选一个未占用的端口并传 `--port`。辅助包没有网络、录音、前台服务权限；临时音频策略由另一个已授权 shell 进程负责。
+服务仅观察 `cn.unipus.cloud`，客户端只连回环地址。端口冲突时选一个未占用的端口并传 `--port`。临时音频策略由已授权的 shell 进程负责。历史页有可识别的“下一页”时可经原有点击接口翻页。只有可滚动列表的页面需要控制桥在握手中声明 `scroll_forward`。新版源码版本码为 8，既有回退包使用版本码 7。旧桥需要滚动时仍可用已保存的历史导出核对。
 
 厂商冻结进程可能导致服务不可用；先检查实际进程状态。有需要且获准时只调整这个辅助程序的后台策略，并记录原值，任务结束恢复。意外退出的原因没有证据时不要直接归因于省电策略。
 
@@ -74,8 +74,24 @@ New-Item -ItemType File work/capture-001/capture.stop
 
 普通系统录音备选需核对媒体音量、音频焦点和通话模式。会议通话模式下增长的 WAV 仍可能是静音；文件大小不证明课程内容。UID 路径不调整用户音量，禁止因为历史记录写过 0 就在收尾时将正在播放的音乐静音。
 
+## 周目录与离线核对
+
+一次训练周共用一个本地目录。每次启动 [training_worker.py](../training_worker.py) 时传相同的 `--week-root`，`--output` 指向其中一个全新的运行目录。这样新进程能读取本周的课程上下文、待核对断点和既有阶段耗时。命令行不传 `--week-root` 时只统计当前运行目录。
+
+自有课程导出、字幕和媒体默认放在周目录的 `materials` 中，也可用 `--materials` 指定已有目录。材料与当前任务身份匹配后可由 `review` 读取。采音回退需要当前课的播放器和已核对的应用 UID。只想查看已有证据时，使用 `{"command":"materials","prepare":false}`。
+
+以下命令只读本地文件，可先于设备连接运行。示例中的路径、任务 ID 和作答版本需换成对应的已存记录。
+
+```powershell
+python ucampus_readonly.py --ui-dir work/snapshots discover home.json --kind listen
+python ucampus_readonly.py --ui-dir work/exports history-pages --kind listen --task-id '<任务ID>' --answer-version 1
+python week_audit.py work/selected-week
+```
+
+`history-pages` 可读取 `history/listen/page-1.json` 等同一分类下的分页导出，也可显式传入有序文件。只有标题时可传 `--title` 查看是否出现过，精确核对使用任务 ID 和作答版本。周预算为可选启动参数，`--max-active-seconds` 与 `--max-consecutive-failures` 会在下一次训练动作前检查阈值，读取状态和核对断点仍可执行。[常驻协议](WORKER.md)
+
 ## 收尾
 
 连续训练使用[固定版本常驻入口](WORKER.md)。同一音频代码支持已固定的 USB 与无线设备；切换传输后重新核对设备与转发，不能混用旧地址。自有整周副屏不要沿用短探针的 `--time-limit`；已有时限必须向 worker 提供真实到期时间，阶段结束后再调整。无时限不意味着无需收尾。
 
-等待录音/采集正常结束、检查释放结果，再移除本次拥有的临时音频文件与 ADB 转发。只关闭本次启用的辅助服务，恢复其原后台策略，保留其他服务。现有版本 6 与个人签名不要被新的源码构建自动替换；回退需要自己保留的原始包和相同签名，`make_rollback.py` 仅针对既有 3→7 回退路径，不是通用修复命令。
+等待录音/采集正常结束、检查释放结果，再移除本次拥有的临时音频文件与 ADB 转发。只关闭本次启用的辅助服务，恢复其原后台策略，保留其他服务。升级旧桥要核对已安装版本和原签名，回退需要自己保留的原始包与相同签名。`make_rollback.py` 专用于既有 3→7 回退路径。

@@ -20,3 +20,41 @@ jobs:
       - run: python -X utf8 -m unittest discover -p "test_*.py" -q
       - run: python -X utf8 -m unittest discover -s dynamic -p "test_*.py" -q
       - run: node --test dynamic/test_cdp_observe.cjs dynamic/test_webview_probe.cjs
+      - uses: actions/setup-java@v4
+        if: runner.os == 'Windows'
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+      - name: Compile and verify the Android accessibility bridge
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+          $tools = Join-Path $sdk 'build-tools/36.0.0'
+          if (!(Test-Path -LiteralPath "$sdk/platforms/android-36/android.jar") -or !(Test-Path -LiteralPath "$tools/aapt2.exe")) {
+            $manager = Join-Path $sdk 'cmdline-tools/latest/bin/sdkmanager.bat'
+            if (!(Test-Path -LiteralPath $manager)) { $manager = (Get-Command sdkmanager.bat -ErrorAction Stop).Source }
+            & $manager "--sdk_root=$sdk" 'platforms;android-36' 'build-tools;36.0.0'
+            if ($LASTEXITCODE -ne 0) { throw "Android SDK installation failed ($LASTEXITCODE)" }
+          }
+          $tempRoot = (Get-Item -LiteralPath $env:RUNNER_TEMP).FullName.TrimEnd('\', '/')
+          $scratch = Join-Path $tempRoot ('ucampus-bridge-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          try {
+            $source = Join-Path $env:GITHUB_WORKSPACE 'bridge'
+            foreach ($part in 'build.ps1', 'AndroidManifest.xml', 'src', 'res') {
+              Copy-Item -LiteralPath (Join-Path $source $part) -Destination $scratch -Recurse
+            }
+            $apk = Join-Path $scratch 'bridge.apk'
+            & (Join-Path $scratch 'build.ps1') -Sdk $sdk -Jdk $env:JAVA_HOME -KeyStore (Join-Path $scratch 'ci-test.p12') -OutputApk $apk
+            $package = & "$tools/aapt2.exe" dump badging $apk | Select-String '^package:'
+            if ($LASTEXITCODE -ne 0 -or $package.Line -notmatch "^package: name='local\.ucampus\.bridge' versionCode='(\d+)'" -or [int]$Matches[1] -lt 8) {
+              throw 'Expected signed local.ucampus.bridge APK version 8 or newer'
+            }
+            Write-Output $package.Line
+          } finally {
+            $target = Get-Item -LiteralPath $scratch
+            if ($target.Parent.FullName -ne $tempRoot -or $target.Name -notmatch '^ucampus-bridge-[a-f0-9]{32}$') { throw 'Unexpected temporary build path' }
+            Remove-Item -LiteralPath $target.FullName -Recurse -Force
+          }

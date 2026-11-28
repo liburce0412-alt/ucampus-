@@ -89,6 +89,7 @@ class MediaIndex:
     def __init__(self):
         self.key = None
         self.streams = []
+        self.duration = None
         self.subtitle_end = 0
         self.cues = []
 
@@ -100,12 +101,18 @@ class MediaIndex:
     def probe(self, path):
         key = self.file_key(path)
         if key != self.key:
-            info = _run("ffprobe", ["-show_entries", "stream=index,codec_type,codec_name:stream_tags=language",
+            info = _run("ffprobe", ["-show_entries", "format=duration:stream=index,codec_type,codec_name:stream_tags=language",
                                     "-of", "json", *input_options(path)])
-            streams = json.loads(info)["streams"]
+            info = json.loads(info)
+            streams = info["streams"]
+            try:
+                duration = float(info.get("format", {}).get("duration", ""))
+            except (TypeError, ValueError):
+                duration = None
             if key != self.file_key(path):
                 raise OSError("Media changed during inspection")
             self.key, self.streams = key, streams
+            self.duration = duration if duration is not None and math.isfinite(duration) and duration > 0 else None
             self.subtitle_end, self.cues = 0, []
         return self.streams
 

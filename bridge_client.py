@@ -52,6 +52,7 @@ class Client:
             raise ValueError("Invalid explicit display id")
         self.display_id = display_id
         self.port, self.socket, self.reader = port, None, None
+        self.can_scroll_forward = False
         self.serial = 0
         self.nodes, self.last, self.last_view = {}, None, {}
 
@@ -61,6 +62,7 @@ class Client:
         if self.socket:
             self.socket.close()
         self.socket = self.reader = None
+        self.can_scroll_forward = False
         self.nodes, self.last, self.last_view = {}, None, {}
 
     def _exchange(self, method, **params):
@@ -87,11 +89,18 @@ class Client:
             if self.socket is None:
                 self.socket = socket.create_connection(("127.0.0.1", self.port), timeout=8)
                 self.reader = self.socket.makefile("rb")
-                hello = self._exchange("ping")
+                try:
+                    hello = self._exchange("ping")
+                except BridgeError:
+                    self.close()
+                    raise
                 if hello.get("protocol") != 1 or hello.get("target") != TARGET:
                     raise ValueError("Wrong bridge protocol or target")
                 if self.display_id and not hello.get("display_selection"):
                     raise ValueError("This bridge cannot select a secondary display")
+                self.can_scroll_forward = hello.get("scroll_forward") is True
+            if method == "scroll_forward" and not self.can_scroll_forward:
+                raise BridgeError("scroll_forward_unavailable")
             if self.display_id:
                 params = {**params, "display_id": self.display_id}
             return self._exchange(method, **params)
@@ -99,8 +108,8 @@ class Client:
             raise
         except (OSError, ValueError, TypeError) as exc:
             self.close()
-            if method == "click":
-                raise OutcomeUnknown("Click outcome unknown; inspect a fresh screen before deciding. Never automatically retry.") from exc
+            if method in ("click", "scroll_forward"):
+                raise OutcomeUnknown(f"{method} outcome unknown; inspect a fresh screen before deciding. Never automatically retry.") from exc
             raise BridgeError("Bridge connection failed; service and ADB forward must already be ready.") from exc
 
     def observe_visible(self,wait_ms=0,full=False):
@@ -135,8 +144,10 @@ class Client:
                     raise
                 time.sleep(.04)
         if data.get("package") != TARGET or not isinstance(data.get("snapshot_id"), str):
+            self.last = None
             raise BridgeError("Invalid snapshot identity")
         if data.get("display_id", 0) != self.display_id:
+            self.last = None
             raise BridgeError("Snapshot belongs to a different display")
         if "nodes" in data:
             self.nodes = data["nodes"]
@@ -212,6 +223,17 @@ class Client:
             raise BridgeError("Unknown node reference")
         try:
             return self.rpc("click", snapshot_id=snapshot_id, ref=ref)
+        finally:
+            self.last = None
+
+    def scroll_forward(self, snapshot_id, ref):
+        if not self.last or snapshot_id != self.last["snapshot_id"] or self.last.get("truncated"):
+            raise BridgeError("Fresh complete snapshot required")
+        node = self.nodes.get(ref, {})
+        if not node.get("scrollable") or not node.get("enabled") or node.get("password"):
+            raise BridgeError("not_scrollable")
+        try:
+            return self.rpc("scroll_forward", snapshot_id=snapshot_id, ref=ref)
         finally:
             self.last = None
 

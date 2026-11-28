@@ -14,6 +14,7 @@ from bridge_client import BridgeError, OutcomeUnknown
 from project_paths import SKILL
 from screen_frames import display_adb
 from training_session import Session
+from task_discovery import player_clocks
 from ucampus_readonly import encode
 
 
@@ -80,7 +81,8 @@ def clock_value(text):
 
 
 class Runner:
-    def __init__(self,session,work,base,*,runtime=None,uid=None,skill=SKILL,capture_transcriber=None):
+    def __init__(self,session,work,base,*,runtime=None,uid=None,skill=SKILL,capture_transcriber=None,
+                 before_capture=None):
         self.session,self.client=session,session.client
         self.work,self.base=Path(work),Path(base)
         self.runtime,self.uid,self.skill=runtime,uid,skill
@@ -88,6 +90,7 @@ class Runner:
         self.reads=self.clicks=0
         self.transition_reads=self.rejected_clicks=0
         self.capture_transcriber=capture_transcriber
+        self.before_capture=before_capture
 
     def observe(self,wait_ms=0,*,during_wait=False):
         if self.stop.exists():raise Paused('Pause requested; inspect the checkpoint before moving the task')
@@ -174,8 +177,10 @@ class Runner:
         playback=None
         if 'clock' in step:
             self.observe();self.anchors(step['before'])
-            self.client.select({'text':step['clock']})
             playback=clock_value(step['clock'])
+            clocks=list(player_clocks(self.client.nodes).values())
+            if len(clocks)!=1 or clock_value(clocks[0])!=playback:
+                raise BridgeError('Playback clock missing, changed or ambiguous')
         directory.mkdir()
         output=directory/'audio'
         stop=output/'capture.stop'
@@ -207,14 +212,12 @@ class Runner:
                     if self.observe(wait_ms=150,during_wait=True):
                         if playback:
                             self.anchors(step['before'])
-                            timers=[row.get('text','') for row in self.client.nodes.values()
-                                    if re.fullmatch(r'\d{1,2}:[0-5]\d\s*/\s*\d{1,2}:[0-5]\d',str(row.get('text','')))]
+                            timers=list(player_clocks(self.client.nodes).values())
                             if len(timers)!=1:raise BridgeError('Playback clock missing or ambiguous; do not replay')
                             initial,total=playback;current,observed_total=clock_value(timers[0])
                             if observed_total!=total:raise BridgeError('Playback clip changed')
                             advanced=advanced or current>initial
-                            # shortcut: this observed player resets to zero; other end states need live calibration.
-                            if advanced and current==0:
+                            if advanced and current in (0,total):
                                 if time.monotonic()-started<total-initial-1:
                                     raise OutcomeUnknown('Playback reset before the remaining media duration; inspect saved audio')
                                 break
@@ -261,11 +264,13 @@ class Runner:
                 self.observe();self.anchors(step['before'])
                 report['in_flight']=index+1
                 if step['action']=='click':
-                    report['pending_click']={'index':index+1,'before':step['before'],'expect':step['expect']}
+                    report['pending_click']={'index':index+1,'before':step['before'],'target':step['target'],'expect':step['expect']}
                 save()
                 started=time.monotonic();action=step['action'];result={}
                 if action=='select':result=self.select(step)
-                elif action=='capture':result=self.capture(step,self.work/f'step-{index+1:02}')
+                elif action=='capture':
+                    if self.before_capture:self.before_capture(index+1,step,self.client.last)
+                    result=self.capture(step,self.work/f'step-{index+1:02}')
                 else:
                     if action=='click':self.click(step)
                     elif action=='word':

@@ -2,7 +2,7 @@
 
 Windows + ADB 的本地控制、音频采集和流程执行工具。目标是让已审阅的训练步骤执行得更快，并尽量让手机主屏继续可用。
 
-本项目不直接调用语言模型服务、不提供题库或账号，也不自动发现并提交整周作业。助手或使用者负责读取题目、准备回答和批准路线；程序执行已确定的步骤并核对应用状态。
+常驻执行器可从 U听力、U口语的任务卡找出本周剩余次数、进入当前训练，按本课可用的材料整理同屏题组。助手或使用者判断题意、准备回答和审阅提交步骤，执行器核对页面与保存结果。
 
 ## 当前能力
 
@@ -12,9 +12,10 @@ Windows + ADB 的本地控制、音频采集和流程执行工具。目标是让
 | 不占手机主屏 | 无线 ADB、scrcpy 副屏、显式显示屏控制 | 同一台 Android 17 / 1440×3200 设备完成无线副屏四项听力及 USB 私有副屏三项口语 |
 | 无需外放收音 | 电脑 PCM → U校园录音；只采 U校园 UID 的播放 | 短词、完整 10 轮 AI、85.774 秒口语直送和长听力采音已有验证 |
 | 避免误操作 | 页面锚点、过期快照拒绝、选择后回读、未知结果不重试 | 新计划执行器含断线、动画变化、暂停与清理测试 |
-| 可量化 | 本地步骤耗时/调用计数、独立 token 元数据审计 | 尚无同条件整周耗时或总 token 降幅结论 |
+| 发现任务和材料 | 任务卡、同课原文与音视频、本课 UID 采音、跨页历史核对 | 真实任务卡已离线回放，跨页与历史身份匹配有模拟测试 |
+| 可量化 | 同一周目录记录训练、恢复、调试的阶段耗时及连续失败，可关联指定的用量日志 | 已复算 3 个 worker 的 9 个阶段，同条件整周耗时及 token 降幅待测 |
 
-听力正文可用一条 `review` 命令取回同屏题组和带时间范围的听力依据。换一组题时，同一文件已提取的字幕范围可直接复用；同次采音的转写有缺段时可只补转缺段。周进度可单独读取，断线后可拿断点核对当前页面。已用往期平台记录和本机音频验证。[使用方法](docs/WORKER.md#正文题组与断线核对) · [同样本时间和数据量](docs/BENCHMARKS.md#同一篇换题与部分转写缓存) · [两个压缩包的采用范围](docs/VALIDATION.md#两个压缩包的采用范围)
+`discover` 读取当周任务卡，`next_task` 进入仍需完成的一项。`materials` 检查本课材料，`review` 将同屏题组与原文、字幕或转写一起返回。换一组题可复用已提取的字幕和同一次采音的转写区间。`history` 查找同一任务及作答版本的记录，`recover` 核对中断步骤，`week_status` 查看本地执行开销。平台上的训练次数由 `weekly` 读取。[常驻入口](docs/WORKER.md) · [测量口径](docs/BENCHMARKS.md) · [验收范围](docs/VALIDATION.md)
 
 已测无线同页读取中位数 **2265 → 8.09 ms**，不代表整周快 280 倍。完整状态数据 **33347 → 2895 字节**，也不代表计费 token 减少 91%。[测量口径与限制](docs/BENCHMARKS.md)。
 
@@ -97,7 +98,7 @@ New-Item -ItemType File work/run-001/pause.stop
 
 `bridge_client.py --port 8794 --display-id 0 serve` 提供观察、点击、批处理和只读周进度工具 `ucampus_live_weekly`，复用同一连接。副屏使用已核对的显示 ID。[MCP 配置示例](codex-mcp.example.toml)
 
-长时间录音和播放计划通过 `workflow_session.py` 运行。`ucampus_readonly.py --ui-dir work/current serve` 可读已有控件快照、研究摘要、周进度和训练历史。保存的数据带有 `cached` 和文件修改时间。
+长时间录音和播放计划通过 `workflow_session.py` 运行。`ucampus_readonly.py --ui-dir work/current serve` 可从已保存的页面或已导出记录读取周进度、首页任务卡和训练历史。其 CLI 提供 `discover` 和 `history-pages`，对应 MCP 工具 `ucampus_discover` 和 `ucampus_history_pages`。缓存结果带有来源标记。[离线使用](docs/SETUP.md#周目录与离线核对)
 
 其他保留入口：
 
@@ -110,6 +111,7 @@ New-Item -ItemType File work/run-001/pause.stop
 | `screen_frames.py` | 可选视频帧复用、严格副屏映射 |
 | `static_audit.py` / `dynamic/` | 用户自备 APK 静态分析与授权动态观察 |
 | `usage_audit.py` | 统计指定本地日志时间段中的 token 元数据 |
+| `week_audit.py` | 按周、单篇或用途汇总 worker 的活动耗时、首尾日历跨度、恢复和用量 |
 | `training_worker.py` / `freeze_runtime.py` | 常驻执行、必要判断交接与固定版本副本 |
 
 ## 测试与量化

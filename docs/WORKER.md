@@ -18,7 +18,7 @@ python freeze_runtime.py work/runtime-run001
 
 ```powershell
 $env:UCAMPUS_RECORDING_SIZE = '1440x3200' # 仅在实际校准此布局之后设置
-python -u work/runtime-run001/training_worker.py --output work/run001 --uid <本次UID> --port 8794 --display-id <逻辑ID> --capture-display-id <SurfaceFlingerID> --xy <麦克风X> <麦克风Y> --option-bounds <左> <上> <右> <下> --display-unlimited
+python -u work/runtime-run001/training_worker.py --week-root work/current-week --output work/current-week/run001 --uid <本次UID> --port 8794 --display-id <逻辑ID> --capture-display-id <SurfaceFlingerID> --xy <麦克风X> <麦克风Y> --option-bounds <左> <上> <右> <下> --display-unlimited
 ```
 
 尖括号是必须替换的实测值，不是可直接运行的参数。新入口先验证录音尺寸配置、UID 与目标设备、桥接转发、显示映射和遮挡；它不会自行开启服务、改分辨率、改音量或切换账号。选项区域和麦克风坐标必须来自当前页面。当前 Pre 版只适用于已验证的 1440×3200 布局及词头位置区域，其他布局先校准。
@@ -68,7 +68,19 @@ USB 重连后重新核对同一设备、转发和显示映射；旧显示 ID 与
 
 ## 正文题组与断线核对
 
-在听力正文页，从已读控件里选两个唯一的文字作为范围起止。把同一课的材料交给常驻执行器，返回区间内可见题干和选项的原始顺序，以及对应材料。执行器在取材料前后分别读取副屏，题组或窗口变化就要求重读。滚动后新出现的题另取一组。Pre 逐题展示时沿用 `pre`。
+同一账号每周指定一个 `--week-root`，同周重连使用该目录下新的 `--output`。切换账号时另用周目录。执行器会复用该周已确认的课程身份和采音回执，只有可验证的同一课、同一次训练和同一段落才能复用现场材料。周目录保存在本机。按下面顺序，每行独立调用。
+
+```json
+{"command":"next_task"}
+{"command":"review"}
+{"command":"week_status"}
+```
+
+`next_task` 读取当前侧周计数，有未达标任务时使用唯一的「开始训练」或「继续训练」入口。当前侧已达标时检查另一侧，两侧都达标后返回 `week_met`。指定 `"kind":"listen"` 或 `"kind":"speak"` 可以只处理一侧。只查看当前任务用 `discover`，它可切到对应主页，保留已打开的练习。
+
+在听力正文页，`review` 自动取出屏内已有题号、题干和选项，按阅读顺序与材料一起返回。它检查题组、段落与窗口在读前读后是否一致。若只显示第二题的前两个选项，返回这两个。滚动后可读下一组。已知的特殊版式仍可显式给出两个唯一文字锚点和材料路径。Pre 逐题页面沿用 `pre`。
+
+材料默认在 `WEEK/materials` 找，也可用 `--materials` 指定课件目录或单个课程 JSON 导出。例如把同课英文字幕放在 `materials/listen/The train.en.vtt`。执行器也能读取当前课已经显示的原文、字幕及可识别的官方媒体引用。多段素材有歧义时核对当前段标识。可用文本和字幕满足本次读取时省去播放与转写。现场只有播放器时，先确认段落和可辨认的播放控件，等待目标 UID 采音就绪，再播放一次并保存回执。自绘播放按钮只有在当前布局已经量过时才传 `--player-bounds 左 上 右 下`。仅检查现有材料用 `{"command":"materials"}`，只读题组和现有材料用 `{"command":"review","prepare":false}`。
 
 ```json
 {"command":"review","first":"可见的首个题干","last":"可见的末个选项","material":"D:/training/lesson.mkv","start":0,"seconds":90}
@@ -82,10 +94,14 @@ USB 重连后重新核对同一设备、转发和显示映射；旧显示 ID 与
 - 时间以秒计，一次可取 1 至 900 秒。字幕返回每句起止时间，`without_cues` 列出没有字幕的区间，其中也可能是静音。判断某道题缺少依据时，针对该段读取原音频。文件缺失、没有可用语音或页面过期时看 `needs_review`。需要解封装时使用 PATH 中的 ffprobe 和 FFmpeg，模型仍由现有本地 worker 复用。
 - 重连后先读 `reconcile`。它只读一次当前页面，返回周计数、旧页面锚点和原计划后置条件的可见状态。旧断点缺少后置条件或控件不唯一时返回 `unknown`。确认具体提交记录时，在同一账号、课程侧和周次的历史中核对准确的任务 ID 与作答版本。部分历史里查不到记录时保留断点，避免重复提交。
 
-已有快照可从命令行或只读 MCP 复核。周进度支持 Android XML、完整控件 JSON、保存的文字行和单侧平台状态导出。历史支持记录数组或 `value.list`。题目标题、周计数增加和评分完成各自有不同的用途，具体提交以同一次作答的记录为准。
+绑定课程后的计划若中断，先发 `{"command":"recover"}`。它从同周目录读取原检查点，核实已完成的步骤或屏上出现的后置状态。核对最终提交可使用明确的任务 ID 和作答版本。结果未知时保留断点。历史可通过 `{"command":"history","kind":"listen","task_id":"0007","answer_version":2}` 查找，先检查本周保存的历史，再在已识别的同侧历史页有界翻页，默认最多 12 页。课程仍在进行时保留题面。只有标题时返回标题线索。
+
+已有快照可从命令行或只读 MCP 复核。周进度支持 Android XML、完整控件 JSON、保存的文字行和单侧平台状态导出。只读 MCP 提供 `ucampus_discover` 和 `ucampus_history_pages`。同侧历史分页可放在 `history/listen/page-1.json` 等路径。
 
 ```powershell
 python ucampus_readonly.py --ui-dir D:/training/saved weekly weekly.json
+python ucampus_readonly.py --ui-dir D:/training/saved discover home.json --kind listen
+python ucampus_readonly.py --ui-dir D:/training/saved history-pages --kind listen --task-id 0007 --answer-version 2
 python ucampus_readonly.py --ui-dir D:/training/saved history history.json --task-id 0007 --answer-version 2
 ```
 
@@ -93,9 +109,11 @@ python ucampus_readonly.py --ui-dir D:/training/saved history history.json --tas
 
 ## 记录实际收益
 
+运行中可用 `week_status`，离线可用 `python week_audit.py work/current-week`。它合并同周多个 worker 的重叠时段，分别给出初始化、执行、恢复、调试、连续失败和未解决操作。提供 `--usage-log 本机用量日志` 后才按阶段时间窗计算 token。可按需要设置 `--max-active-seconds` 或 `--max-consecutive-failures`，到达阈值在下一次训练动作前暂停，仍可观察和核对。
+
 题组事件另记材料来源、可见文字行数和核对结果。补转缺段时记录实际送进模型的音频秒数，读取内嵌字幕时记录是否命中已有索引。采音计划记录 `material_mode`。
 
-`manifest.json` 记录运行文件版本、设备、显示 ID、初始化和首次模型加载耗时；`events.jsonl` 记录阶段起止、判断等待、短词动作、正常完成或失败。命令可加 `"purpose":"recovery"` 或 `"purpose":"debug"`；默认 `training`。阶段总时长与判断等待会重叠，不能再次相加；判断等待也不等于纯模型计算时间。
+`manifest.json` 记录运行文件版本、设备、显示 ID、初始化和首次模型加载耗时。`events.jsonl` 记录阶段起止、判断等待、短词动作及完成状态。历史核对与断点恢复默认计入 `recovery`，其余命令默认计入 `training`，另可显式标注 `"purpose":"debug"`。阶段总时长已包含判断等待。
 
 用阶段起止时间调用 `usage_audit.py`。它自动识别 Codex 累计用量和 DSH v4 独立用量，将 `input_tokens` 统一为包含缓存的输入，另外列出未缓存输入与缓存输入。没有匹配格式、缺字段、总量不一致、单文件混合格式会明确报错；同一 DSH 请求用量值相同不代表重复。非零 DSH 缓存写入语义尚无可靠样本，暂时拒绝。不同路径的重叠日志仍需调用方避免重复输入。
 
