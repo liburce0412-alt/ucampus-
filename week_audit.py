@@ -174,7 +174,16 @@ def _checkpoint_keys(root, directory, checkpoint, runs):
     if suffix != f"{number:03}":
         return set()
     parents = {path.parent.parent} if path.is_absolute() else {base / path.parent.parent for base in (root, directory)}
-    return {(runs[parent], number) for parent in parents if parent in runs}
+    matches = set()
+    for parent in parents:
+        try:
+            # Windows can record the short (8.3) spelling of an existing worker directory.
+            resolved = parent.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if resolved.is_relative_to(root) and resolved in runs:
+            matches.add((runs[resolved], number))
+    return matches
 
 
 def _recoveries(root, receipts, runs, stages, pending):

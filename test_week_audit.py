@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -106,6 +107,24 @@ class WeekTests(unittest.TestCase):
         self.assertEqual((result["unclosed_stages"], result["unreconciled_stages"], result["active_seconds"]), (1, 0, 1))
         self.assertEqual(result["outcomes"]["complete"], 1)
         self.assertTrue(stage_gate(self.root, max_active_seconds=10)["allowed"])
+
+    def test_recovery_recognizes_alternate_os_spelling_of_its_worker_directory(self):
+        log = self.runlog("long worker directory", [stage(1, 1, 2, task="A", outcome="stage_failed")])
+        directory = log.parent
+        if os.name == "nt":
+            import ctypes
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = ctypes.windll.kernel32.GetShortPathNameW(str(directory), buffer, len(buffer))
+            if not length or Path(buffer.value) == directory:
+                self.skipTest("The test volume does not create short directory names")
+            alias = Path(buffer.value)
+        else:
+            alias = self.root.parent / "alias"
+            alias.symlink_to(directory, target_is_directory=True)
+        checkpoint = alias / "stage-001" / "checkpoint.json"
+        self.runlog("resumed", [{"kind":"week_recovered","time":at(3),"task":"A","checkpoint":str(checkpoint)}])
+        report = summarize(self.root)
+        self.assertEqual((report["verified_recoveries"], report["consecutive_failures"]), (1, 0))
 
     def test_old_and_duplicate_receipts_only_resolve_their_original_stage(self):
         def receipt(time, checkpoint, task="A"):
