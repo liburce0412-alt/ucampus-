@@ -20,6 +20,7 @@ def encode(value):
 
 
 def cached_file(root, name, suffixes):
+    root = Path(root).resolve(strict=True)
     path = (root / name).resolve(strict=True)
     if not path.is_relative_to(root) or not path.is_file() or path.suffix.lower() not in suffixes:
         raise ValueError("Expected a supported file inside the configured UI directory")

@@ -185,10 +185,14 @@ class ReviewTests(unittest.TestCase):
         data = {"value": {"weekDoneTaskCount": 3, "weekFrequency": 5}, "perWeek": 3}
         path = self.root / "saved.json"
         path.write_text(json.dumps(data))
+        alias = self.root / "subdir"
+        alias.mkdir()
+        self.assertEqual(readonly.weekly(alias / "..", path.name)["done"], 3)
         def call(name, **args):
             message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                        "params": {"name": name, "arguments": {"file": path.name, **args}}}
             reply = readonly.dispatch(message, self.root)["result"]
+            self.assertFalse(reply["isError"], reply["content"][0]["text"])
             return json.loads(reply["content"][0]["text"])
         self.assertEqual(call("ucampus_weekly")["status"], "in_progress")
         data["value"] = {"list": [{"taskId": "0007", "ansVersion": 2, "scoreIsOut": True},
