@@ -17,7 +17,7 @@ import wave
 
 from audio_injection_trial import inject_once,word_turn
 from bridge_client import compact,BridgeError
-from lesson_material import collect
+from lesson_material import MediaIndex, collect
 from lesson_status import question_group
 from project_paths import SKILL
 from screen_frames import display_adb,check_display_visible
@@ -78,6 +78,7 @@ class Worker:
         self.session,self.client,self.runtime=session,session.client,runtime
         self.args,self.root,self.receive,self.emit=args,args.output,receive,emit
         self.model=None;self.sequence=0;self.request=0
+        self.media_index=MediaIndex()
         self.parts=module('worker_audio_parts',args.skill/'scripts/audio-parts.py')
         if not hasattr(self.parts,'transcribe_parts'):raise ValueError('Use the bundled runtime with resident transcription support')
         self.initial_versions=versions(args.skill)
@@ -243,7 +244,7 @@ class Worker:
             view, questions = visible_group()
             material = collect(command['material'], command['start'], command['seconds'],
                                subtitle=command.get('subtitle'), subtitle_offset=command.get('subtitle_offset'), uid=self.args.uid,
-                               read_wav=self.parts.read_part, transcribe=self.text)
+                               read_wav=self.parts.read_part, transcribe=self.text, media_index=self.media_index)
             after, current = visible_group()
         except (OSError, ValueError, RuntimeError, ImportError, subprocess.TimeoutExpired) as error:
             return {'status': 'needs_review', 'reason': str(error)}
@@ -270,8 +271,13 @@ class Worker:
             elif kind=='reconcile' and set(command)=={'command','checkpoint'}:result=self.client.reconcile(command['checkpoint'])
             elif kind=='review':
                 result=self.review(command)
+                material=result.get('material',{})
                 metrics={'result_status':result['status'],'visible_rows':len(result.get('questions',[])),
-                         'material_source':result.get('material',{}).get('source')}
+                         'material_source':material.get('source')}
+                if 'asr_intervals' in material:
+                    metrics['asr_audio_seconds']=round(sum(b-a for a,b in material['asr_intervals']),3)
+                if 'subtitle_index_reused' in material:
+                    metrics['subtitle_index_reused']=material['subtitle_index_reused']
             elif kind=='plan' and command.keys() in ({'command','plan'}, {'command','plan','material_mode'}):
                 plan=validate(command['plan'],self.root)
                 self.check(sum(s.get('timeout',30) for s in plan['steps']))

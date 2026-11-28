@@ -10,8 +10,9 @@ import wave
 
 import numpy as np
 from bridge_client import Client
-from lesson_material import collect, stream_index, subtitle_cues
+from lesson_material import MediaIndex, capture_cues, collect, stream_index, subtitle_cues
 from lesson_status import weekly_ui
+from project_paths import SKILL
 from training_worker import Worker
 import ucampus_readonly as readonly
 
@@ -67,6 +68,8 @@ class ReviewTests(unittest.TestCase):
         def get(uid, seconds, read):
             return collect(str(self.wav), 0, seconds, uid=uid, read_wav=read, transcribe=self.no_call)
         self.assertEqual(get(10034, 3, self.no_call)["cues"], [[1.4, 1.9, "Hello."]])
+        self.assertEqual(capture_cues(transcript, 0, 3), [[1.4, 1.9, "Hello."]])
+        self.assertEqual(capture_cues(transcript, 0, 4), [])
         options = dict(uid=10034, subtitle=str(self.subtitle), read_wav=self.no_call, transcribe=self.no_call)
         unaligned = collect(str(self.wav), 0, 3, **options)
         self.assertEqual(unaligned["source"], "capture_transcript")
@@ -81,6 +84,64 @@ class ReviewTests(unittest.TestCase):
             empty = Mock(return_value=np.empty(0, dtype=np.float32))
             self.assertEqual(get(10034, 4, empty)["source"], "unavailable")
             empty.assert_called_once()
+
+    def test_transcribe_only_missing_capture_chunks_and_keep_recognized_silence(self):
+        (self.root / "ready.json").write_text('{"mode":"capture","uid":10034}')
+        # Out-of-order and overlapping chunks are valid. The last line is still being written.
+        chunks = [{"start":3,"seconds":1,"segments":[{"start":3,"end":4,"text":"Last."}]},
+                  {"start":0,"seconds":1,"segments":[{"start":0,"end":.4,"text":"First."}]},
+                  {"start":.6,"seconds":.9,"segments":[]}]
+        (self.root / "transcript.jsonl").write_text("\n".join(map(json.dumps, chunks)) + '\n{"start":')
+        read = Mock(side_effect=lambda path, start, seconds: np.ones(round(seconds * 16000), dtype=np.float32))
+        asr = Mock(return_value="Middle.")
+        def get():
+            return collect(str(self.wav), 0, 4, uid=10034, read_wav=read, transcribe=asr)
+        result = get()
+        self.assertEqual(result["source"], "capture_transcript_with_asr")
+        self.assertEqual(result["cues"], [[0,.4,"First."],[1.5,3,"Middle."],[3,4,"Last."]])
+        self.assertEqual(result["asr_intervals"], [[1.5,3]])
+        self.assertEqual(result["unresolved_intervals"], [])
+        read.assert_called_once_with(self.wav.resolve(), 1.5, 1.5)
+        self.assertEqual(len(asr.call_args.args[0]), 24000)
+
+        # EOF inside a gap retains known cues, and leaves the missing tail unresolved.
+        read.side_effect = lambda *args: np.ones(8000, dtype=np.float32)
+        partial = get()
+        self.assertEqual(partial["source"], "unavailable")
+        self.assertEqual(partial["unresolved_intervals"], [[2,3]])
+        self.assertIn([3,4,"Last."], partial["cues"])
+        asr.return_value = ""
+        self.assertEqual(get()["source"], "unavailable")
+
+    def test_worker_media_index_reuses_prefix_and_invalidates_replaced_input(self):
+        media = self.root / "two tracks.mkv"
+        media.write_bytes(b"first")
+        client = SimpleNamespace(nodes=nodes("Questions", "First?", "Last option"), display_id=7,
+                                 observe_visible=Mock(return_value={"window":12,"snapshot_id":"a","truncated":False}))
+        args = SimpleNamespace(uid=10034, skill=SKILL, output=self.root / "run", display_deadline=None)
+        worker = Worker(SimpleNamespace(client=client), SimpleNamespace(serial=lambda: "fixture"), args, self.no_call)
+        worker.text = self.no_call
+        def get(start, seconds):
+            command = {"command":"review","first":"Questions","last":"Last option","material":str(media),
+                       "start":start,"seconds":seconds}
+            return worker.execute(command)["result"]["material"]
+        def run(tool, args):
+            if tool == "ffprobe":
+                return b'{"streams":[{"index":1,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng"}}]}'
+            return SUBTITLE.replace("First", media.read_bytes().decode()).encode()
+        with patch("lesson_material._run", side_effect=run) as commands:
+            first = get(0,3)
+            self.assertFalse(first["subtitle_index_reused"])
+            first["cues"][0][2] = "edited caller output"
+            self.assertEqual(get(1,1)["cues"], [[.25,2,"first cue."]])
+            self.assertTrue(get(1,1)["subtitle_index_reused"])
+            self.assertFalse(get(2.5,1)["subtitle_index_reused"])
+            self.assertEqual([x.args[0] for x in commands.call_args_list], ["ffprobe","ffmpeg","ffmpeg"])
+            media.write_bytes(b"replacement")
+            changed = get(0,2)
+            self.assertFalse(changed["subtitle_index_reused"])
+            self.assertEqual(changed["cues"][0][2], "replacement cue.")
+            self.assertEqual([x.args[0] for x in commands.call_args_list[-2:]], ["ffprobe","ffmpeg"])
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "Optional FFmpeg pair unavailable")
     def test_compressed_english_subtitle_and_empty_interval_audio_fallback(self):
@@ -111,6 +172,7 @@ class ReviewTests(unittest.TestCase):
         worker.initial_versions = {}
         worker.sequence = worker.request = 0
         worker.parts = SimpleNamespace(read_part=self.no_call)
+        worker.media_index = MediaIndex()
         worker.text = self.no_call
         items = nodes("Outside", "While", "Q1?", "Yes", "No", "Q2?", "Yes", "No", "Submit", "Other")
         items["3"]["password"] = True

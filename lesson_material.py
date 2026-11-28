@@ -15,6 +15,7 @@ DEMUXERS = {".mp4": "mov", ".m4a": "mov", ".mov": "mov", ".m4v": "mov",
             ".ogg": "ogg", ".opus": "ogg", ".flac": "flac", ".wav": "wav"}
 CAPTIONS = {".srt", ".vtt"}
 MAX_SUBTITLE_BYTES = 1024 * 1024
+MAX_ASR_GAPS = 32
 STAMP = r"(?:\d{2,}:)?\d{2}:[0-5]\d[.,]\d{3}"
 TIMELINE = re.compile(rf"({STAMP})[ \t]+-->[ \t]+({STAMP})(?:[ \t].*)?")
 
@@ -83,16 +84,70 @@ def stream_index(streams, kind):
     return None
 
 
-def capture_cues(file, start, end):
-    """Reuse only contiguous, already-transcribed chunks of the same UID capture."""
+class MediaIndex:
+    """Keep the stream list and extracted subtitle prefix for one local media file."""
+    def __init__(self):
+        self.key = None
+        self.streams = []
+        self.subtitle_end = 0
+        self.cues = []
+
+    @staticmethod
+    def file_key(path):
+        st = path.stat()
+        return path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def probe(self, path):
+        key = self.file_key(path)
+        if key != self.key:
+            info = _run("ffprobe", ["-show_entries", "stream=index,codec_type,codec_name:stream_tags=language",
+                                    "-of", "json", *input_options(path)])
+            streams = json.loads(info)["streams"]
+            if key != self.file_key(path):
+                raise OSError("Media changed during inspection")
+            self.key, self.streams = key, streams
+            self.subtitle_end, self.cues = 0, []
+        return self.streams
+
+    def subtitles(self, path, index, start, end):
+        reused = end <= self.subtitle_end
+        if not reused:
+            # Preserve an overlapping cue that begins before start. Later pages can reuse this prefix.
+            raw = _run("ffmpeg", ["-nostdin", *input_options(path), "-map", f"0:{index}", "-t", str(end),
+                                  "-fs", str(MAX_SUBTITLE_BYTES + 1), "-f", "webvtt", "pipe:1"])
+            cues = subtitle_cues(raw, 0, end)
+        if self.file_key(path) != self.key:
+            raise OSError("Media changed during subtitle extraction")
+        if not reused:
+            self.cues, self.subtitle_end = cues, end
+        return [c.copy() for c in self.cues if c[0] < end and c[1] > start], reused
+
+
+def uncovered(start, end, ranges, tolerance=0):
+    cursor, gaps = start, []
+    for left, right in sorted(ranges):
+        if left > cursor + tolerance:
+            gaps.append([cursor, left])
+        cursor = max(cursor, right)
+    if cursor < end - tolerance:
+        gaps.append([cursor, end])
+    return gaps
+
+
+def capture_windows(file, start, end):
+    """Read timed text and locate unprocessed audio using chunk coverage, including silence."""
     with file.open("rb") as stream:
         raw = stream.read(MAX_SUBTITLE_BYTES + 1)
     if len(raw) > MAX_SUBTITLE_BYTES:
         raise ValueError("Transcript exceeds 1 MiB")
-    through = start
-    cues = []
-    for line in raw.splitlines():
-        row = json.loads(line)
+    coverage, cues = [], []
+    for line in raw.splitlines(keepends=True):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            if coverage and not line.endswith((b"\n", b"\r")):
+                break  # The live writer may still be appending its last line.
+            raise
         left, duration = row["start"], row["seconds"]
         if type(left) not in (float, int) or type(duration) not in (float, int) or not (
             math.isfinite(left) and math.isfinite(duration) and left >= 0 and duration > 0
@@ -101,9 +156,7 @@ def capture_cues(file, start, end):
         right = left + duration
         if right <= start or left >= end:
             continue
-        if left > through + 1 / 16000:
-            return []
-        through = max(through, right)
+        coverage.append((max(start, left), min(end, right)))
         for segment in row["segments"]:
             a, b, body = segment["start"], segment["end"], segment["text"].strip()
             if not math.isfinite(a) or not math.isfinite(b):
@@ -111,8 +164,6 @@ def capture_cues(file, start, end):
             a, b = max(a, left), min(b, right)
             if body and a < b and a < end and b > start:
                 cues.append([a, b, body])
-    if through < end - 1 / 16000:
-        return []
     merged, last_by_text = [], {}
     for cue in sorted(cues, key=lambda c: c[0]):
         previous = last_by_text.get(cue[2])
@@ -121,10 +172,37 @@ def capture_cues(file, start, end):
         else:
             merged.append(cue)
             last_by_text[cue[2]] = cue
-    return merged
+    return merged, uncovered(start, end, coverage, tolerance=1 / 16000)
 
 
-def collect(material, start, seconds, *, subtitle=None, subtitle_offset=None, read_wav, transcribe, uid=None):
+def capture_cues(file, start, end):
+    """Return cues only if the producer has processed the whole requested interval."""
+    cues, gaps = capture_windows(file, start, end)
+    return [] if gaps else cues
+
+
+def transcribe_gaps(path, gaps, read_wav, transcribe):
+    cues, attempted, unresolved = [], [], []
+    for left, right in gaps:
+        try:
+            data = read_wav(path, left, right - left)
+        except (OSError, wave.Error, EOFError, ValueError):
+            unresolved.append([left, right])
+            continue
+        until = min(right, left + len(data) / 16000)
+        if len(data):
+            attempted.append([left, until])
+            body = transcribe(data).strip()
+            if body:
+                cues.append([left, until, body])
+            else:
+                unresolved.append([left, until])
+        if until < right - 1 / 16000:
+            unresolved.append([until, right])
+    return cues, attempted, unresolved
+
+
+def collect(material, start, seconds, *, subtitle=None, subtitle_offset=None, read_wav, transcribe, uid=None, media_index=None):
     if type(start) not in (int, float) or type(seconds) not in (int, float) or not (
         math.isfinite(start) and 0 <= start <= 86400 and 1 <= seconds <= 900
     ):
@@ -148,13 +226,7 @@ def collect(material, start, seconds, *, subtitle=None, subtitle_offset=None, re
             return None
         if sum(len(c[2]) for c in cues) > 20000:
             raise ValueError("Split this subtitle interval into smaller windows")
-        cursor, gaps = start, []
-        for left, right, _ in cues:
-            if left > cursor:
-                gaps.append([cursor, left])
-            cursor = max(cursor, right)
-        if cursor < end:
-            gaps.append([cursor, end])
+        gaps = uncovered(start, end, ((a, b) for a, b, _ in cues))
         return {**result, "source": source, "track": name, "cues": cues, "without_cues": gaps, "notices": notices}
 
     if is_capture and subtitle is not None and subtitle_offset is None:
@@ -183,12 +255,20 @@ def collect(material, start, seconds, *, subtitle=None, subtitle_offset=None, re
     transcript = path.with_name("transcript.jsonl")
     if is_capture and transcript.is_file():
         try:
-            packet = from_cues(capture_cues(transcript, start, end), "capture_transcript", transcript.name)
-            if packet:
-                return packet
-            notices.append("no_complete_transcript_for_interval")
+            cues, gaps = capture_windows(transcript, start, end)
         except (ValueError, OSError, TypeError, AttributeError, KeyError):
             notices.append("transcript_unreadable")
+        else:
+            if not gaps and cues:
+                return from_cues(cues, "capture_transcript", transcript.name)
+            if gaps and gaps != [[start, end]] and len(gaps) <= MAX_ASR_GAPS:
+                # For highly fragmented logs, one bounded pass avoids dozens of model invocations.
+                extra, attempted, unresolved = transcribe_gaps(path, gaps, read_wav, transcribe)
+                source = "unavailable" if unresolved else "capture_transcript_with_asr"
+                packet = from_cues(sorted(cues + extra, key=lambda c: c[0]), source, transcript.name)
+                return {**(packet or result), "source": source, "asr_intervals": attempted,
+                        "unresolved_intervals": unresolved, "notices": notices}
+            notices.append("no_complete_transcript_for_interval")
 
     def from_audio(data):
         if not len(data):
@@ -207,18 +287,15 @@ def collect(material, start, seconds, *, subtitle=None, subtitle_offset=None, re
         else:
             return from_audio(data)
 
-    options = input_options(path)
-    info = _run("ffprobe", ["-show_entries", "stream=index,codec_type,codec_name:stream_tags=language",
-                            "-of", "json", *options])
-    streams = json.loads(info)["streams"]
+    media_index = media_index if media_index is not None else MediaIndex()
+    streams = media_index.probe(path)
     index = stream_index(streams, "subtitle")
     if index is not None:
         try:
-            # Starting at the beginning retains a cue that starts before the requested interval.
-            raw = _run("ffmpeg", ["-nostdin", *options, "-map", f"0:{index}", "-t", str(end),
-                                   "-fs", str(MAX_SUBTITLE_BYTES + 1), "-f", "webvtt", "pipe:1"])
-            packet = from_cues(subtitle_cues(raw, start, end), "embedded_subtitle", index)
+            cues, reused = media_index.subtitles(path, index, start, end)
+            packet = from_cues(cues, "embedded_subtitle", index)
             if packet:
+                packet["subtitle_index_reused"] = reused
                 return packet
             notices.append("no_subtitle_cues_in_interval")
         except (ValueError, subprocess.TimeoutExpired):
@@ -226,6 +303,8 @@ def collect(material, start, seconds, *, subtitle=None, subtitle_offset=None, re
     index = stream_index(streams, "audio")
     if index is None:
         return {**result, "source": "unavailable", "notices": [*notices, "no_unique_english_audio"]}
-    raw = _run("ffmpeg", ["-nostdin", "-ss", str(start), *options, "-map", f"0:{index}", "-t", str(seconds),
+    raw = _run("ffmpeg", ["-nostdin", "-ss", str(start), *input_options(path), "-map", f"0:{index}", "-t", str(seconds),
                           "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"])
+    if media_index.file_key(path) != media_index.key:
+        raise OSError("Media changed during audio decoding")
     return from_audio(np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768)
